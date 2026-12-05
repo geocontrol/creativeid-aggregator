@@ -10,12 +10,16 @@
  *   GET  /v1/works/:uri                    work + its persona + its loops
  *   GET  /v1/disciplines                   disciplines in use, for filters
  *   POST /v1/index                         { uri, sourceType?, pdsUrl?, handle? }
- *   POST /v1/jetstream/event               one Jetstream commit (for tests and bridges)
- *   POST /v1/seed                          load the fictional demo personas
+ *   POST /v1/jetstream/event               one Jetstream event (for tests and bridges)   [ingest token]
+ *   POST /v1/seed                          load the fictional demo personas             [ingest token]
  *   GET  /v1/stats
  * Read-only routes allow any origin (CORS), so other sites can query it.
+ * The two write routes marked [ingest token] need `Authorization: Bearer
+ * <INGEST_TOKEN>`; with no token configured they are off, unless
+ * `allowUnauthenticatedIngest` is set for local development.
  */
 
+import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, IncomingMessage, Server, ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
 import { extname, join, resolve, sep } from "node:path";
@@ -38,6 +42,13 @@ export interface AggregatorServerOptions {
   allowPrivateHosts?: boolean;
   /** DNS lookup used by the private-network guard (tests inject one). */
   lookup?: LookupFn;
+  /**
+   * Shared secret for POST /v1/jetstream/event and POST /v1/seed, sent as
+   * `Authorization: Bearer <token>`. Unset means those routes are off.
+   */
+  ingestToken?: string;
+  /** Development only: open those routes to anyone when no token is set. */
+  allowUnauthenticatedIngest?: boolean;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -83,6 +94,22 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(JSON.stringify(payload, null, 2));
 }
 
+const digest = (s: string) => createHash("sha256").update(s, "utf8").digest();
+
+/** Constant-time check of `Authorization: Bearer <token>` against the configured token. */
+function checkIngestAuth(req: IncomingMessage, token: string | undefined, allowUnauthenticated: boolean): void {
+  if (!token) {
+    if (allowUnauthenticated) return;
+    throw new HttpError(403, "Ingest is turned off on this index (no INGEST_TOKEN is set).");
+  }
+  const header = req.headers.authorization ?? "";
+  const given = /^Bearer\s+(.+)$/i.exec(header)?.[1]?.trim() ?? "";
+  // Hash both sides so the comparison is constant-time whatever their lengths.
+  if (!given || !timingSafeEqual(digest(given), digest(token))) {
+    throw new HttpError(401, "Missing or wrong ingest token.");
+  }
+}
+
 const PROTOCOLS = new Set(["atproto", "solid", "static"]);
 
 export function createAggregatorServer(options: AggregatorServerOptions = {}): Server {
@@ -91,11 +118,16 @@ export function createAggregatorServer(options: AggregatorServerOptions = {}): S
   const store = options.store ?? new IndexStore(join(projectRoot, "data", "index.json"));
   const publicDir = options.publicDir ?? join(projectRoot, "public");
   const allowPrivate = options.allowPrivateHosts ?? false;
+  const ingestToken = options.ingestToken || undefined;
+  const allowUnauthenticatedIngest = options.allowUnauthenticatedIngest ?? false;
   // A public index checks every outbound hop (handles, did:web, DID-document PDS
   // endpoints, pdsUrl, redirects), not just the identifier it was given.
   const fetchImpl = allowPrivate
     ? options.fetchImpl ?? fetch
     : guardFetch(options.fetchImpl ?? fetch, { lookup: options.lookup });
+  // Only a local index takes a PDS or handle from the caller; a public one
+  // always reads a DID's records from the PDS its DID document lists.
+  const resolveCtx = { fetchImpl, trustCallerPds: allowPrivate };
 
   const requirePersona = async (identifier: string): Promise<IndexedPersona> => {
     const p = await store.find(identifier);
@@ -153,7 +185,7 @@ export function createAggregatorServer(options: AggregatorServerOptions = {}): S
           if (!allowPrivate && (isPrivateHost(identifier) || (pdsUrl && isPrivateHost(pdsUrl)))) {
             throw new HttpError(400, "This index doesn't fetch from private networks.");
           }
-          const bundle = await resolvePersona({ uri: identifier, pdsUrl }, { fetchImpl });
+          const bundle = await resolvePersona({ uri: identifier, pdsUrl }, resolveCtx);
           await store.upsertBundle(bundle);
           persona = bundle.persona;
         }
@@ -183,7 +215,7 @@ export function createAggregatorServer(options: AggregatorServerOptions = {}): S
         }
         let bundle;
         try {
-          bundle = await resolvePersona(body, { fetchImpl });
+          bundle = await resolvePersona(body, resolveCtx);
         } catch (err) {
           if (err instanceof PrivateNetworkError) throw err;
           throw new HttpError(422, (err as Error).message);
@@ -198,12 +230,14 @@ export function createAggregatorServer(options: AggregatorServerOptions = {}): S
       }
 
       if (path === "/v1/jetstream/event" && method === "POST") {
+        checkIngestAuth(req, ingestToken, allowUnauthenticatedIngest);
         const event = await readJsonBody<JetstreamCommitEvent>(req);
-        const result = await store.applyCommit(event);
+        const result = await store.applyEvent(event);
         return sendJson(res, result.applied ? 200 : 202, result);
       }
 
       if (path === "/v1/seed" && method === "POST") {
+        checkIngestAuth(req, ingestToken, allowUnauthenticatedIngest);
         for (const b of demoBundles()) await store.upsertBundle(b);
         return sendJson(res, 200, { seeded: demoBundles().length, stats: await store.stats() });
       }

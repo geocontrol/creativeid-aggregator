@@ -268,6 +268,26 @@ describe("M6 · the index", () => {
     assert.equal((await store.stats()).works, 3, "only the other personas' works remain");
   });
 
+  it("an inactive account (deleted, taken down) is removed with its records and matches", async () => {
+    const did = "did:plc:demoamaowusu";
+    const fresh = new IndexStore(join(dir, "accounts.json"));
+    for (const b of demoBundles(NOW)) await fresh.upsertBundle(b);
+    assert.ok((await fresh.stats()).loops.work > 0);
+    assert.deepEqual(await fresh.applyEvent({ did, kind: "account", account: { did, active: true } }), { applied: false, reason: "Account is active." });
+    assert.ok(await fresh.find(did));
+    assert.deepEqual(await fresh.applyEvent({ did, kind: "account", account: { did, active: false, status: "deleted" } }), { applied: true });
+    assert.equal(await fresh.find(did), null);
+    const stats = await fresh.stats();
+    assert.equal(stats.personas, 4);
+    assert.deepEqual(stats.loops, { peer: 0, work: 0 }, "every match involved Ama");
+    assert.ok(!(await fresh.search({ q: "ama" })).results.some((p) => p.did === did));
+    // Works kept for an account whose profile was never indexed go too.
+    await fresh.applyCommit({ did: "did:plc:orphan", kind: "commit", commit: { operation: "create", collection: NSID.work, rkey: "w", record: { title: "Orphan" } } }, NOW);
+    const works = (await fresh.stats()).works;
+    assert.deepEqual(await fresh.applyEvent({ did: "did:plc:orphan", kind: "account", account: { active: false, status: "takendown" } }), { applied: true });
+    assert.equal((await fresh.stats()).works, works - 1);
+  });
+
   it("persists, and sets aside a v1 index file instead of misreading it", async () => {
     const reopened = new IndexStore(join(dir, "index.json"));
     assert.equal((await reopened.stats()).personas, 5);
@@ -305,6 +325,9 @@ describe("M6 · Jetstream listener", () => {
     send("not json");
     await js.idle();
     assert.equal((await store.find("live.example"))?.name, "Live Persona");
+    send({ did: "did:plc:live", time_us: 1_800_000_010_000_000, kind: "account", account: { did: "did:plc:live", active: false, status: "deleted" } });
+    await js.idle();
+    assert.equal(await store.find("did:plc:live"), null, "a deleted account is no longer listed");
     assert.equal(await readFile(join(dir, "cursor"), "utf8"), "1800000010000000");
 
     sockets[0].s.onclose?.({});
@@ -355,6 +378,8 @@ describe("Jetstream · reading a new account whole", () => {
   });
 });
 
+const TOKEN = "test-ingest-token";
+
 describe("M6 · API", () => {
   let dir: string;
   let server: Server;
@@ -365,13 +390,13 @@ describe("M6 · API", () => {
   before(async () => {
     dir = await mkdtemp(join(tmpdir(), "creativeid-api-"));
     const store = new IndexStore(join(dir, "index.json"));
-    server = createAggregatorServer({ store, allowPrivateHosts: false });
+    server = createAggregatorServer({ store, allowPrivateHosts: false, ingestToken: TOKEN });
     open = createAggregatorServer({ store: new IndexStore(join(dir, "open.json")), allowPrivateHosts: true });
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
     await new Promise<void>((r) => open.listen(0, "127.0.0.1", () => r()));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     openBase = `http://127.0.0.1:${(open.address() as AddressInfo).port}`;
-    await fetch(`${base}/v1/seed`, { method: "POST" });
+    await fetch(`${base}/v1/seed`, { method: "POST", headers: { Authorization: `Bearer ${TOKEN}` } });
   });
 
   after(async () => {
@@ -419,6 +444,72 @@ describe("M6 · API", () => {
     assert.deepEqual([s.json.personas, s.json.works, s.json.connections, s.json.loops], [5, 5, 7, { peer: 1, work: 2 }]);
     assert.equal((await get("/v1/personas/nobody.example")).status, 404);
     assert.equal((await get("/v1/artists")).status, 404, "/v1/artists is retired");
+  });
+
+  it("ingest routes need the token: refused without it, accepted with it", async () => {
+    const did = "did:plc:forged";
+    const event = { did, kind: "commit", commit: { operation: "create", collection: NSID.profile, rkey: "self", record: { name: "Forged" } } };
+    const post = (path: string, headers: Record<string, string> = {}, body: unknown = event) =>
+      fetch(`${base}${path}`, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
+    for (const headers of <Record<string, string>[]>[{}, { Authorization: "Bearer wrong" }, { Authorization: TOKEN }, { Authorization: `Bearer ${TOKEN}x` }]) {
+      assert.equal((await post("/v1/jetstream/event", headers)).status, 401, JSON.stringify(headers));
+      assert.equal((await post("/v1/seed", headers)).status, 401);
+    }
+    assert.equal((await get(`/v1/personas/${did}`)).status, 404, "nothing forged");
+    const ok = await post("/v1/jetstream/event", { Authorization: `Bearer ${TOKEN}` });
+    assert.equal(ok.status, 200);
+    assert.equal((await get(`/v1/personas/${did}`)).json.persona.name, "Forged");
+    const gone = await post("/v1/jetstream/event", { Authorization: `Bearer ${TOKEN}` }, { did, kind: "account", account: { did, active: false, status: "deleted" } });
+    assert.equal(gone.status, 200, "account events go through the bridge too");
+    assert.equal((await get(`/v1/personas/${did}`)).status, 404);
+  });
+
+  it("with no token set, ingest routes are off unless the development flag is on", async () => {
+    const closed = createAggregatorServer({ store: new IndexStore(join(dir, "closed.json")) });
+    const dev = createAggregatorServer({ store: new IndexStore(join(dir, "dev.json")), allowUnauthenticatedIngest: true });
+    try {
+      const bases: string[] = [];
+      for (const s of [closed, dev]) {
+        await new Promise<void>((r) => s.listen(0, "127.0.0.1", () => r()));
+        bases.push(`http://127.0.0.1:${(s.address() as AddressInfo).port}`);
+      }
+      for (const path of ["/v1/seed", "/v1/jetstream/event"]) {
+        const r = await fetch(`${bases[0]}${path}`, { method: "POST", headers: { Authorization: "Bearer anything" }, body: "{}" });
+        assert.equal(r.status, 403, path);
+      }
+      assert.equal((await get("/v1/stats", bases[0])).json.personas, 0);
+      assert.equal((await fetch(`${bases[1]}/v1/seed`, { method: "POST" })).status, 200);
+      assert.equal((await get("/v1/stats", bases[1])).json.personas, 5);
+    } finally {
+      for (const s of [closed, dev]) await new Promise<void>((r) => s.close(() => r()));
+    }
+  });
+
+  it("a public index ignores a caller's pdsUrl and handle and reads the PDS from the DID document", async () => {
+    const asked: string[] = [];
+    const network = (async (input: string | URL | Request) => {
+      const url = String(input);
+      asked.push(url);
+      if (url.startsWith("https://plc.directory/")) {
+        return Response.json({ id: "did:plc:real", alsoKnownAs: ["at://real.example"], service: [{ id: "#atproto_pds", type: "AtprotoPersonalDataServer", serviceEndpoint: "https://real-pds.example" }] });
+      }
+      if (url.includes("getRecord")) return Response.json({ uri: "at://did:plc:real/x/self", cid: "c", value: { name: url.startsWith("https://real-pds.example") ? "Real" : "Fake" } });
+      return Response.json({ records: [] });
+    }) as typeof fetch;
+    const lookup = async () => [{ address: "93.184.216.34", family: 4 }];
+    const pub = createAggregatorServer({ store: new IndexStore(join(dir, "pub.json")), fetchImpl: network, lookup: lookup as never });
+    await new Promise<void>((r) => pub.listen(0, "127.0.0.1", () => r()));
+    try {
+      const b = `http://127.0.0.1:${(pub.address() as AddressInfo).port}`;
+      const r = await fetch(`${b}/v1/index`, { method: "POST", body: JSON.stringify({ uri: "did:plc:real", pdsUrl: "https://attacker.example", handle: "someone-else.example" }) });
+      const json = (await r.json()) as any;
+      assert.equal(r.status, 200, JSON.stringify(json));
+      assert.equal(json.persona.name, "Real");
+      assert.equal(json.persona.handle, "real.example");
+      assert.ok(!asked.some((u) => u.includes("attacker.example")));
+    } finally {
+      await new Promise<void>((r) => pub.close(() => r()));
+    }
   });
 
   it("a public index refuses to fetch from private networks; a local one allows it", async () => {

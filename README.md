@@ -18,7 +18,11 @@ Open **http://localhost:3500**. On first start it loads five fictional demo pers
 | `PORT` (default 3500), `HOST` (default 127.0.0.1) | Where it listens |
 | `JETSTREAM=on` | Listen live to AT Protocol (only the three CultureBlocs creative collections). Off by default, so a local run makes no network connections of its own. |
 | `JETSTREAM_URL` | Use another Jetstream instance |
-| `ALLOW_PRIVATE_HOSTS=true` | Let `/v1/index` fetch from localhost and private networks when not bound to localhost. On automatically for a local run, so a studio on the same machine can be indexed. |
+| `ALLOW_PRIVATE_HOSTS=true` | Let `/v1/index` fetch from localhost and private networks when not bound to localhost, and take `pdsUrl`/`handle` from the caller. On automatically for a local run, so a studio on the same machine can be indexed. |
+| `INGEST_TOKEN` | Shared secret for `POST /v1/jetstream/event` and `POST /v1/seed`, sent as `Authorization: Bearer <token>`. **Unset means both routes are off.** Generate a long random value, e.g. `openssl rand -hex 32`. The Jetstream listener doesn't need it. |
+| `ALLOW_UNAUTHENTICATED_INGEST=true` | Development only: open those two routes to anyone when no `INGEST_TOKEN` is set. Never set it on a reachable instance. |
+
+See [`.env.example`](.env.example).
 
 ## What it indexes
 
@@ -31,7 +35,7 @@ Open **http://localhost:3500**. On first start it loads five fictional demo pers
 Ways in:
 - **Studio ping:** add this directory under *Publish → Directories to tell* in the studio, and every publish tells it where to look.
 - **`POST /v1/index`** with an at:// link, DID, @handle, https URL, or a bare domain (its `/.well-known/creativeid.jsonld` is read).
-- **Jetstream** (`JETSTREAM=on`): creates, edits and deletes arrive live.
+- **Jetstream** (`JETSTREAM=on`): creates, edits and deletes arrive live. When an account is deleted, taken down, suspended or deactivated, everything held for it is removed.
 
 Published data is treated as untrusted: values are type-checked and capped at the lexicon limits, documents are limited to 256 KB and 10 s, and a public instance refuses to fetch from private networks. That check runs on every outbound request (handles, `did:web` hosts, PDS endpoints from DID documents, `pdsUrl`, and each redirect hop) after DNS resolution, so names that resolve to private, loopback, link-local or IPv4-mapped IPv6 addresses are refused too. Requires Node.js 24.22.1+ (see `.nvmrc`).
 
@@ -58,8 +62,8 @@ Read-only routes allow any origin (CORS).
 | `GET /v1/disciplines` | Disciplines in use, most common first |
 | `GET /v1/stats` | Counts by record type, protocol and match type |
 | `POST /v1/index` | `{ uri, sourceType?, pdsUrl?, handle? }`: fetch and (re)index one persona |
-| `POST /v1/jetstream/event` | Apply one Jetstream commit (for bridges and tests) |
-| `POST /v1/seed` | Load the fictional demo personas |
+| `POST /v1/jetstream/event` | Apply one Jetstream commit, identity or account event (for bridges and tests). Needs `Authorization: Bearer <INGEST_TOKEN>` |
+| `POST /v1/seed` | Load the fictional demo personas. Needs `Authorization: Bearer <INGEST_TOKEN>` |
 
 ## Development
 

@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
 
 import { IndexStore } from "./indexer.js";
+import { guardFetch } from "./netguard.js";
 import { startJetstream } from "./jetstream.js";
 import { demoBundles } from "./seed.js";
 import { createAggregatorServer } from "./server.js";
@@ -39,11 +40,28 @@ if (isMain) {
     console.log("Loaded 5 fictional demo personas (SEED=off to start empty).");
   }
 
+  const allowPrivateHosts = local || process.env.ALLOW_PRIVATE_HOSTS === "true";
+
   if (process.env.JETSTREAM === "on" || process.env.JETSTREAM_URL) {
-    startJetstream(store, { endpoint: process.env.JETSTREAM_URL || undefined, cursorFile: join(dataDir, "jetstream-cursor") });
+    startJetstream(store, {
+      endpoint: process.env.JETSTREAM_URL || undefined,
+      cursorFile: join(dataDir, "jetstream-cursor"),
+      // Reading a new account whole goes through the same private-network guard as /v1/index.
+      fetchImpl: allowPrivateHosts ? undefined : guardFetch(fetch),
+    });
   }
 
-  createAggregatorServer({ store, allowPrivateHosts: local || process.env.ALLOW_PRIVATE_HOSTS === "true" }).listen(port, host, () => {
+  const ingestToken = process.env.INGEST_TOKEN || undefined;
+  const allowUnauthenticatedIngest = process.env.ALLOW_UNAUTHENTICATED_INGEST === "true";
+  if (!ingestToken) {
+    console.log(
+      allowUnauthenticatedIngest
+        ? "ALLOW_UNAUTHENTICATED_INGEST=true: anyone can POST /v1/jetstream/event and /v1/seed. Development only."
+        : "POST /v1/jetstream/event and /v1/seed are off (set INGEST_TOKEN to turn them on)."
+    );
+  }
+
+  createAggregatorServer({ store, allowPrivateHosts, ingestToken, allowUnauthenticatedIngest }).listen(port, host, () => {
     console.log(`CreativeID Aggregator running at http://${host === "127.0.0.1" ? "localhost" : host}:${port}`);
   });
 }

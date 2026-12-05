@@ -7,6 +7,10 @@
  * started explicitly (JETSTREAM=on), so a local aggregator makes no network
  * connections by default.
  *
+ * Jetstream also sends account events for every account; when one stops
+ * being active (deleted, taken down, suspended, deactivated) everything held
+ * for it is removed.
+ *
  * Jetstream only carries changes. When it shows activity from an account the
  * index doesn't know yet, the listener reads that account's whole persona once
  * (profile, works and connections), so records published before the
@@ -43,6 +47,8 @@ export interface JetstreamOptions {
    * resolving it from the account's PDS; `false` turns it off.
    */
   backfill?: ((did: string) => Promise<PersonaBundle>) | false;
+  /** Fetch used by the default backfill (pass a guarded one on a public index). */
+  fetchImpl?: typeof fetch;
 }
 
 export function jetstreamUrl(endpoint: string, cursor?: number): string {
@@ -72,7 +78,7 @@ export function startJetstream(store: IndexStore, options: JetstreamOptions = {}
   let lastSaved = 0;
   const backfill = options.backfill === false
     ? null
-    : options.backfill ?? ((did: string) => resolvePersona({ uri: did, sourceType: "atproto" }));
+    : options.backfill ?? ((did: string) => resolvePersona({ uri: did, sourceType: "atproto" }, { fetchImpl: options.fetchImpl, trustCallerPds: false }));
   const tried = new Set<string>();
   let backfills: Promise<void> = Promise.resolve();
 
@@ -102,6 +108,13 @@ export function startJetstream(store: IndexStore, options: JetstreamOptions = {}
     if (event.time_us) cursor = event.time_us;
     if (event.kind === "identity" && event.identity) {
       await store.setHandle(event.did, event.identity.handle);
+    } else if (event.kind === "account" && event.account) {
+      // Deleted, taken down, suspended or deactivated: stop listing them.
+      const r = await store.applyAccount(event);
+      if (r.applied) {
+        tried.delete(event.did); // if they come back, their next commit reads them whole again
+        log(`removed ${event.did} (account ${event.account.status ?? "inactive"})`);
+      }
     } else if (event.kind === "commit") {
       const isNew = !!backfill && event.commit?.operation !== "delete" && !tried.has(event.did)
         && !(await store.find(event.did));
