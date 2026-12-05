@@ -157,6 +157,42 @@ export class IndexStore {
     return { applied: true };
   }
 
+  /**
+   * Applies a Jetstream account event. An account that is no longer active
+   * (deleted, taken down, suspended or deactivated) is removed from the index
+   * with all its works and connections, so its matches go too. Returns
+   * whether anything was removed.
+   */
+  async applyAccount(event: JetstreamCommitEvent): Promise<{ applied: boolean; reason?: string }> {
+    await this.init();
+    if (event.kind !== "account" || !event.account) return { applied: false, reason: "Not an account event." };
+    if (event.account.active !== false) return { applied: false, reason: "Account is active." };
+    return { applied: await this.removeAccount(event.did) };
+  }
+
+  /** Removes everything held for an ATProto account, even works and connections whose profile isn't indexed. */
+  async removeAccount(did: string): Promise<boolean> {
+    await this.init();
+    const id = makePersonaId("atproto", did);
+    const before = this.personas.size + this.works.size + this.connections.size;
+    this.personas.delete(id);
+    this.dropRecordsOf(id);
+    if (this.personas.size + this.works.size + this.connections.size === before) return false;
+    await this.persist();
+    return true;
+  }
+
+  /** Applies any Jetstream event: commit, identity (handle change) or account (status change). */
+  async applyEvent(event: JetstreamCommitEvent, now: Date = new Date()): Promise<{ applied: boolean; reason?: string }> {
+    if (event?.kind === "commit") return this.applyCommit(event, now);
+    if (event?.kind === "account") return this.applyAccount(event);
+    if (event?.kind === "identity" && event.identity) {
+      await this.setHandle(event.did, event.identity.handle);
+      return { applied: true };
+    }
+    return { applied: false, reason: "Not a commit, identity or account event." };
+  }
+
   /** Records a handle change from a Jetstream identity event. */
   async setHandle(did: string, handle: string | undefined): Promise<void> {
     await this.init();

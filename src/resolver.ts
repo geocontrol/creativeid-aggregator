@@ -23,6 +23,13 @@ export interface ResolveContext {
   now?: Date;
   plcDirectory?: string;
   publicApi?: string;
+  /**
+   * Take a PDS or handle from the caller (`pdsUrl`, `handle`, or an xrpc URL)
+   * instead of the DID document. Default true, for local sandboxes. A public
+   * index sets it false: otherwise anyone could serve made-up records for
+   * someone else's DID from a server of their own.
+   */
+  trustCallerPds?: boolean;
 }
 
 export function detectProtocol(uri: string, hint?: SourceProtocol): SourceProtocol {
@@ -82,17 +89,18 @@ async function resolveAtproto(raw: string, input: IndexRequestInput, ctx: Resolv
   const fetchImpl = ctx.fetchImpl ?? fetch;
   const opts = { fetchImpl, plcDirectory: ctx.plcDirectory, publicApi: ctx.publicApi };
   let repo = raw.replace(/^@/, "");
-  let pds = input.pdsUrl?.replace(/\/+$/, "");
+  const trustCaller = ctx.trustCallerPds ?? true;
+  let pds = trustCaller ? input.pdsUrl?.replace(/\/+$/, "") : undefined;
 
   if (raw.startsWith("at://")) {
     repo = raw.slice(5).split("/")[0];
   } else if (raw.includes("/xrpc/com.atproto.repo.")) {
     const u = new URL(raw);
-    pds = pds ?? `${u.origin}${u.pathname.split("/xrpc/")[0]}`;
+    if (trustCaller) pds = pds ?? `${u.origin}${u.pathname.split("/xrpc/")[0]}`;
     repo = u.searchParams.get("repo") ?? repo;
   }
 
-  let handle = input.handle;
+  let handle = trustCaller ? input.handle : undefined;
   const did = repo.startsWith("did:") ? repo : await resolveHandle(repo, opts);
   if (!repo.startsWith("did:")) handle = handle ?? repo;
   if (!pds) {

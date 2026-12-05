@@ -166,7 +166,7 @@ export interface IndexRequestInput {
   handle?: string;
 }
 
-/** A Jetstream commit event for one of the creative collections. */
+/** A Jetstream event: a commit to one of the creative collections, or an identity or account change. */
 export interface JetstreamCommitEvent {
   did: string;
   time_us?: number;
@@ -180,4 +180,6 @@ export interface JetstreamCommitEvent {
     record?: Record<string, unknown>;
   };
   identity?: { did: string; handle?: string };
+  /** Account status: `active: false` with a status such as deleted, takendown, suspended or deactivated. */
+  account?: { did?: string; active: boolean; status?: string };
 }

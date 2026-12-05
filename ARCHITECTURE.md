@@ -37,11 +37,13 @@ AT Protocol pushes changes to the whole network; Solid Pods and websites have to
 | Pattern | Covers | Status | Notes |
 |---|---|---|---|
 | **Ping on publish** (`POST /v1/index`) | All three | Built | The studio sends it after each publish when a directory is configured. Cheap, and the only way to discover new Pods and websites without a central registry. |
-| **Jetstream** (filtered firehose) | AT Protocol | Built, opt-in (`JETSTREAM=on`) | Subscribes to the three creative collections only, so traffic is tiny. Has a cursor file and back-off. Finds personas nobody pinged about. |
+| **Jetstream** (filtered firehose) | AT Protocol | Built, opt-in (`JETSTREAM=on`) | Subscribes to the three creative collections only, so traffic is tiny. Has a cursor file and back-off. Finds personas nobody pinged about. Account events that mark an account inactive (deleted, taken down, suspended, deactivated) remove it from the index. |
 | **On-demand resolve** (`GET /v1/personas/:id?resolve=true`) | All three | Built | Any DID, handle, URL or domain works on first use. |
 | **Conditional re-polling** (`ETag` / `If-None-Match`) | Solid, websites | Not built | ETags are already stored; a refresher job would keep file-based personas current without re-downloading. |
 
-Whatever the route, the same normaliser (`src/graph.ts`) turns ATProto records, JSON-LD and Turtle into one shape. A test proves all three give an identical persona, using fixtures generated from the studio's own code. Published data is untrusted: values are type-checked and capped at lexicon limits, documents are limited to 256 KB and 10 s, and a public instance refuses to fetch from private networks.
+Whatever the route, the same normaliser (`src/graph.ts`) turns ATProto records, JSON-LD and Turtle into one shape. A test proves all three give an identical persona, using fixtures generated from the studio's own code. Published data is untrusted: values are type-checked and capped at lexicon limits, documents are limited to 256 KB and 10 s, and a public instance refuses to fetch from private networks. A public instance also ignores a caller's `pdsUrl` and `handle`, and always reads a DID's records from the PDS its DID document lists, so nobody can serve made-up records for someone else's DID.
+
+The two write routes that bypass fetching (`POST /v1/jetstream/event` and `POST /v1/seed`) need a shared secret (`INGEST_TOKEN`) and are off without one. The live Jetstream listener writes to the index directly, not over HTTP, so it needs no token.
 
 ## Matches
 
@@ -77,4 +79,4 @@ Cheap choices that matter at any tier:
 - **Peer matches need DIDs,** so file- and Solid-based personas can make claims but can't be the far end of a peer match.
 - **The private-network check is by host name;** DNS rebinding isn't covered. A public instance should also restrict outbound traffic.
 - **No re-polling of files yet** (see above). File-based personas refresh only when pinged or resolved.
-- **The handle is taken from the DID document** (or the ping). Jetstream identity events update it; there's no periodic re-check.
+- **The handle is taken from the DID document** (or, on a local instance only, the ping). Jetstream identity events update it; there's no periodic re-check.
